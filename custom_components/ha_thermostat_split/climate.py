@@ -87,6 +87,8 @@ _LOGGER = logging.getLogger(__name__)
 
 CONTROL_INTERVAL = timedelta(seconds=30)
 ADOPT_GRACE = timedelta(seconds=180)
+CLOUD_ECHO_GRACE = timedelta(seconds=60)
+POWER_BOOST_COOLDOWN = timedelta(seconds=180)
 STARTUP_GRACE_S = 120.0
 STARTUP_STABILIZE_IDLE_S = 45.0
 
@@ -172,6 +174,7 @@ class HAThermostatSplit(ClimateEntity, RestoreEntity):
             max_offset=float(cfg.get(CONF_INVERTER_MAX_OFFSET, 2.0)),
             p_band=float(cfg.get(CONF_INVERTER_P_BAND, 1.5)),
             step=0.5,
+            power_threshold_w=self._threshold,
         )
         self._outdoor_sensor: str | None = cfg.get(CONF_OUTDOOR_TEMP)
         self._outdoor_temp: float | None = None
@@ -206,6 +209,7 @@ class HAThermostatSplit(ClimateEntity, RestoreEntity):
         self._last_setpoint_sent: float | None = None
         self._cycle_started_at: datetime | None = None
         self._split_confirmed_heat = False
+        self._compressor_seen_on = False
         self._user_target_changed = False
         self._tracker: CompressorTracker | None = None
         self._lock = asyncio.Lock()
@@ -386,6 +390,7 @@ class HAThermostatSplit(ClimateEntity, RestoreEntity):
         if split is not None and split.state == HVACMode.HEAT:
             self._demand = True
             self._split_confirmed_heat = True
+            self._compressor_seen_on = True
             self._cycle_started_at = now - timedelta(minutes=10)
             self._tracker.set_active(self._entry.entry_id, True)
             if self._learning_enabled and self._temp is not None:
@@ -802,6 +807,8 @@ class HAThermostatSplit(ClimateEntity, RestoreEntity):
                     return
 
             tracker = self._tracker
+            if self._demand and tracker.is_on:
+                self._compressor_seen_on = True
             decision = decide(
                 heating=self._demand,
                 temp=self._temp,
@@ -810,6 +817,7 @@ class HAThermostatSplit(ClimateEntity, RestoreEntity):
                 compressor_on=tracker.is_on,
                 compressor_age_s=tracker.age_s(now),
                 others_active=tracker.others_active(self._entry.entry_id),
+                compressor_seen_on=self._compressor_seen_on,
             )
 
             # Application du délai anti-spam sur START/STOP
@@ -871,6 +879,7 @@ class HAThermostatSplit(ClimateEntity, RestoreEntity):
             )
             self._demand = False
             self._split_confirmed_heat = False
+            self._compressor_seen_on = False
             self._cycle_started_at = None
             if self._hvac_mode == HVACMode.HEAT:
                 self._hvac_mode = HVACMode.OFF
@@ -891,6 +900,7 @@ class HAThermostatSplit(ClimateEntity, RestoreEntity):
             )
             self._demand = True
             self._split_confirmed_heat = True
+            self._compressor_seen_on = bool(self._tracker and self._tracker.is_on)
             self._cycle_started_at = now
             if self._hvac_mode == HVACMode.OFF:
                 self._hvac_mode = HVACMode.HEAT
@@ -954,6 +964,8 @@ class HAThermostatSplit(ClimateEntity, RestoreEntity):
             startup_grace_s=self._inverter_params.startup_grace_s,
             soft_start_error=self._inverter_params.soft_start_error,
             max_plausible_bias=self._inverter_params.max_plausible_bias,
+            power_threshold_w=self._threshold,
+            high_power_limit_w=self._inverter_params.high_power_limit_w,
         )
 
         comp_age_s = (
@@ -1054,6 +1066,7 @@ class HAThermostatSplit(ClimateEntity, RestoreEntity):
         if await self._send_heat(cycle_elapsed_s=0.0):
             self._demand = True
             self._split_confirmed_heat = was_heat
+            self._compressor_seen_on = bool(self._tracker and self._tracker.is_on)
             self._last_command = now
             self._user_target_changed = False
             self._tracker.set_active(self._entry.entry_id, True)
@@ -1078,6 +1091,7 @@ class HAThermostatSplit(ClimateEntity, RestoreEntity):
         if ok:
             self._demand = False
             self._split_confirmed_heat = False
+            self._compressor_seen_on = False
             self._cycle_started_at = None
             self._last_setpoint_sent = None
             self._user_target_changed = False
@@ -1095,7 +1109,7 @@ class HAThermostatSplit(ClimateEntity, RestoreEntity):
         if not self._demand:
             return
         if self._last_command is not None:
-            min_gap = timedelta(seconds=5) if self._user_target_changed else timedelta(seconds=25)
+            min_gap = timedelta(seconds=5) if self._user_target_changed else timedelta(seconds=30)
             if now - self._last_command < min_gap:
                 return
 
@@ -1130,10 +1144,33 @@ class HAThermostatSplit(ClimateEntity, RestoreEntity):
         except (TypeError, ValueError):
             max_temp, step = 30.0, 0.5
 
+        # Protection écho Cloud (~3 s) : juste après un envoi réussi, si l'entité split
+        # réaffiche brièvement l'ancienne consigne, on raisonne sur _last_setpoint_sent
+        # pour ne pas renvoyer un doublon inutile 30 s plus tard.
+        in_cloud_echo_grace = (
+            self._last_command is not None
+            and (now - self._last_command) < CLOUD_ECHO_GRACE
+            and self._last_setpoint_sent is not None
+            and not self._user_target_changed
+        )
+        effective_current = self._last_setpoint_sent if in_cloud_echo_grace else current
+
         wanted = self._split_setpoint_to_send(cycle_elapsed_s=cycle_elapsed_s)
         raw_split_temp = self._get_split_current_temp()
         comp_on = bool(self._tracker and self._tracker.is_on)
         power_w = self._tracker.power_w if self._tracker is not None else None
+        high_power_limit = self._inverter_params.high_power_limit_w
+        power_braking = bool(
+            power_w is not None
+            and (
+                power_w >= high_power_limit
+                or (
+                    power_w >= 1000.0
+                    and self._temp is not None
+                    and (self._target - self._temp) <= 0.35
+                )
+            )
+        )
 
         clamped_split_temp = raw_split_temp
         if raw_split_temp is not None and self._temp is not None:
@@ -1158,15 +1195,11 @@ class HAThermostatSplit(ClimateEntity, RestoreEntity):
             if (
                 self._temp is not None
                 and (self._target - self._temp) >= 0.4
-                and not (
-                    power_w is not None
-                    and power_w >= 1000.0
-                    and (self._target - self._temp) <= 0.35
-                )
+                and not power_braking
             )
             else 0.5
         )
-        if clamped_split_temp is not None and current < clamped_split_temp + min_safe_margin:
+        if clamped_split_temp is not None and effective_current < clamped_split_temp + min_safe_margin:
             safe_floor = round(
                 min(
                     clamped_split_temp + max(min_safe_margin, self._inverter_params.min_offset),
@@ -1180,7 +1213,7 @@ class HAThermostatSplit(ClimateEntity, RestoreEntity):
             ):
                 safe_floor = round((clamped_split_temp + min_safe_margin) / step) * step
             wanted = min(max_temp, max(wanted, round(safe_floor, 1)))
-            if wanted > current:
+            if wanted > effective_current:
                 anti_thermo_off = True
 
         # 2. Relance anti-idle basée uniquement sur la puissance PAC :
@@ -1191,29 +1224,45 @@ class HAThermostatSplit(ClimateEntity, RestoreEntity):
             rescue_sp = round(
                 min(raw_split_temp + max(1.0, self._inverter_params.min_offset), 28.0) / step
             ) * step
-            wanted = min(max_temp, max(wanted, current, round(rescue_sp, 1)))
-            if current < raw_split_temp + 1.0 and wanted > current:
+            wanted = min(max_temp, max(wanted, effective_current, round(rescue_sp, 1)))
+            if effective_current < raw_split_temp + 1.0 and wanted > effective_current:
                 anti_idle_rescue = True
 
         # 3. Verrouillage anti-baisse uniquement en croisière basse puissance (< 650 W) hors démarrage :
         # Empêche un micro-cran de -0.5 °C quand la pièce est encore froide et que la PAC stagne au ralenti,
-        # sans jamais bloquer la baisse rapide quand le capot ventilé refroidit (current - wanted >= 1.0).
+        # sans jamais bloquer la baisse rapide quand le capot ventilé refroidit (effective_current - wanted >= 1.0).
         if (
             cycle_elapsed_s is not None
             and cycle_elapsed_s >= self._inverter_params.startup_grace_s
             and self._temp is not None
             and (self._target - self._temp) >= 0.5
             and power_w is not None
-            and 45.0 < power_w < 650.0
-            and (current - wanted) <= 0.5
+            and self._threshold < power_w < 650.0
+            and (effective_current - wanted) <= 0.5
         ):
-            wanted = max(wanted, current)
+            wanted = max(wanted, effective_current)
 
-        # 4. Baisse rapide anti-pic uniquement compresseur actif quand le capot chaud vient d'être purgé
+        # 4. Freinage immédiat anti-pic haute puissance (>= 1500 W) :
+        # Empêche la CU-3Z68CBE (6,8 kW) sur un seul split de monter à 2500-2750 W
+        # et de déclencher une coupure haute pression de 4 min.
+        high_power_brake = (
+            comp_on
+            and power_w is not None
+            and power_w >= high_power_limit
+            and wanted < effective_current
+            and (effective_current - wanted) >= (step - 0.05)
+        )
+
+        # 5. Baisse rapide anti-pic uniquement compresseur actif quand le capot chaud vient d'être purgé
         # au démarrage ou quand on approche de la consigne (écart >= 1.0 °C vers le bas).
         fast_step_down = (
             comp_on
-            and (current - wanted) >= 1.0
+            and (effective_current - wanted) >= 1.0
+            and (
+                self._user_target_changed
+                or self._last_command is None
+                or (now - self._last_command) >= timedelta(seconds=45)
+            )
             and (
                 (
                     cycle_elapsed_s is not None
@@ -1223,47 +1272,56 @@ class HAThermostatSplit(ClimateEntity, RestoreEntity):
             )
         )
         brake_near_target = (
-            wanted < current
+            wanted < effective_current
             and self._temp is not None
             and self._temp >= (self._target - 0.15)
+            and (power_w is None or power_w >= 800.0)
         )
 
-        # 5. Relance puissance immédiate si la PAC est bloquée au ralenti (< 650 W)
-        # alors que la pièce est en demande (écart >= 0.5 °C).
+        # 6. Relance puissance progressive si la PAC est bloquée au ralenti (< 650 W)
+        # alors que la pièce est en demande (écart >= 0.5 °C), espacée d'au moins 3 min
+        # pour laisser l'inverter répondre à chaque palier de +1.0 °C.
+        power_boost_ready = (
+            self._user_target_changed
+            or self._last_command is None
+            or (now - self._last_command) >= POWER_BOOST_COOLDOWN
+        )
         power_boost_needed = (
-            cycle_elapsed_s is not None
+            power_boost_ready
+            and cycle_elapsed_s is not None
             and cycle_elapsed_s >= self._inverter_params.startup_grace_s
             and comp_on
             and power_w is not None
-            and 45.0 < power_w < 650.0
+            and self._threshold < power_w < 650.0
             and self._temp is not None
             and (self._target - self._temp) >= 0.5
-            and (wanted - current) >= (step - 0.05)
+            and (wanted - effective_current) >= (step - 0.05)
         )
 
         urgent = (
             self._user_target_changed
             or anti_thermo_off
             or anti_idle_rescue
+            or high_power_brake
             or fast_step_down
             or power_boost_needed
         )
         if not urgent:
             if self._last_command is not None and now - self._last_command < self._anti_spam:
                 return
-            # En montée progressive de démarrage (wanted > current) ou en freinage à l'approche de la cible,
-            # on applique dès l'anti-spam (90 s) sans attendre les 5 min de modulation lente
+            # En montée progressive de démarrage (wanted > effective_current) ou en freinage soutenu
+            # à l'approche de la cible, on applique dès l'anti-spam (90 s) sans attendre 5 min
             if (
                 (
                     cycle_elapsed_s is not None
                     and cycle_elapsed_s < self._inverter_params.startup_grace_s
-                    and wanted > current
+                    and wanted > effective_current
                 )
                 or brake_near_target
             ):
-                if abs(current - wanted) < (step - 0.05):
+                if abs(effective_current - wanted) < (step - 0.05):
                     return
-            elif resync_due and abs(current - wanted) >= 0.5:
+            elif resync_due and abs(effective_current - wanted) >= 0.5:
                 # Réaffirmation périodique douce une fois resync_minutes écoulé
                 pass
             else:
@@ -1274,9 +1332,9 @@ class HAThermostatSplit(ClimateEntity, RestoreEntity):
                 ):
                     return
                 # Zone morte calquée sur le pas de consigne (0.5 °C) pour permettre la modulation basse puissance (~500 W)
-                if abs(current - wanted) < (step - 0.05):
+                if abs(effective_current - wanted) < (step - 0.05):
                     return
-        elif abs(current - wanted) < 0.4:
+        elif abs(effective_current - wanted) < 0.4:
             self._user_target_changed = False
             return
 
@@ -1288,9 +1346,13 @@ class HAThermostatSplit(ClimateEntity, RestoreEntity):
                 "maintien anti-coupure"
                 if anti_thermo_off
                 else (
-                    "relance puissance PAC"
-                    if (anti_idle_rescue or power_boost_needed)
-                    else ("baisse rapide anti-pic" if fast_step_down else self._inverter_mode_desc)
+                    "limitation anti-pic PAC"
+                    if high_power_brake
+                    else (
+                        "relance puissance PAC"
+                        if (anti_idle_rescue or power_boost_needed)
+                        else ("baisse rapide anti-pic" if fast_step_down else self._inverter_mode_desc)
+                    )
                 )
             )
             _LOGGER.debug(

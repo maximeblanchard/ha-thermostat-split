@@ -69,13 +69,20 @@ class CompressorTracker:
             value *= 1000.0
         return value
 
+    def _is_compressor_on(self, watts: float) -> bool:
+        """Évalue l'état ON/OFF avec hystérésis (évite les faux rebonds sur résistance de carter ~60 W)."""
+        if self.is_on:
+            off_threshold = self.threshold_w * 0.75 if self.threshold_w >= 80.0 else self.threshold_w
+            return watts > off_threshold
+        return watts > self.threshold_w
+
     @callback
     def _handle_power(self, event: Event) -> None:
         watts = self._to_watts(event.data.get("new_state"))
         if watts is None:
             return  # on garde l'état précédent
         self.power_w = round(watts, 1)
-        on = watts > self.threshold_w
+        on = self._is_compressor_on(watts)
         now = dt_util.utcnow()
         if self.since is None:
             self.since = now
@@ -106,7 +113,7 @@ class CompressorTracker:
         if watts is None:
             return
         self.power_w = round(watts, 1)
-        on = watts > self.threshold_w
+        on = self._is_compressor_on(watts)
         if on != self.is_on:
             now = dt_util.utcnow()
             if on:

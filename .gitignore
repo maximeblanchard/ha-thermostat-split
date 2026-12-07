@@ -2,6 +2,11 @@
 scratch/
 *.csv
 
+# Local Project Docs (ignored by Git)
+agents.md
+architecture.md
+status.md
+
 # Python
 __pycache__/
 *.py[cod]

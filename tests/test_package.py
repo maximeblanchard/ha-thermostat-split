@@ -33,6 +33,7 @@ class PackageIntegrityTests(unittest.TestCase):
         const_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(const_mod)
         self.assertEqual(manifest["version"], const_mod.VERSION)
+        self.assertGreaterEqual(const_mod.DEFAULTS[const_mod.CONF_POWER_THRESHOLD], 100.0)
 
     def test_translations_parity(self):
         strings = _flatten_keys(json.loads((CC_DIR / "strings.json").read_text(encoding="utf-8")))

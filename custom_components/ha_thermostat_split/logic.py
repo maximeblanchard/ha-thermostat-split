@@ -32,9 +32,11 @@ class InverterParams:
     max_offset: float = 2.0
     p_band: float = 1.5
     step: float = 0.5
-    startup_grace_s: float = 360.0
+    startup_grace_s: float = 480.0
     soft_start_error: float = 1.0
     max_plausible_bias: float = 3.5
+    power_threshold_w: float = 100.0
+    high_power_limit_w: float = 1500.0
 
 
 @dataclass(frozen=True)
@@ -58,14 +60,16 @@ def decide(
     compressor_on: bool,
     compressor_age_s: float | None,
     others_active: bool,
+    compressor_seen_on: bool = False,
 ) -> Decision:
     """Décide s'il faut démarrer, arrêter ou ne rien faire.
 
-    heating          : la pièce demande actuellement de la chaleur (split en chauffe)
-    compressor_on    : état global du compresseur (puissance au-dessus du seuil)
-    compressor_age_s : secondes depuis le dernier changement d'état du compresseur
-                       (None = inconnu, traité comme « assez ancien »)
-    others_active    : une autre pièce demande de la chaleur sur le même groupe
+    heating            : la pièce demande actuellement de la chaleur (split en chauffe)
+    compressor_on      : état global du compresseur (puissance au-dessus du seuil)
+    compressor_age_s   : secondes depuis le dernier changement d'état du compresseur
+                         (None = inconnu, traité comme « assez ancien »)
+    others_active      : une autre pièce demande de la chaleur sur le même groupe
+    compressor_seen_on : True si le compresseur a déjà tourné durant ce cycle de chauffe
     """
     if not heating:
         if temp > target - params.cold_tolerance:
@@ -82,11 +86,22 @@ def decide(
         )
 
     # la pièce chauffe
-    if not compressor_on and temp >= target:
+    if not compressor_on and not compressor_seen_on and temp >= target:
         return Decision(STOP, "annulation démarrage : cible déjà atteinte sans compresseur")
     if temp < target + params.hot_tolerance:
         return Decision(HOLD, "chauffe en cours")
-    if others_active or not compressor_on:
+    if others_active:
+        return Decision(STOP, "cible atteinte")
+    if not compressor_on:
+        # Micro-coupure (< 60 s) en cours de cycle actif (ex. inversion vanne 4 voies de dégivrage) :
+        # attendre confirmation avant de couper le split si le dépassement reste modéré.
+        if (
+            compressor_seen_on
+            and compressor_age_s is not None
+            and compressor_age_s < 60.0
+            and temp < target + params.max_overshoot
+        ):
+            return Decision(HOLD, "micro-pause compresseur en cours (attente confirmation)")
         return Decision(STOP, "cible atteinte")
     if compressor_age_s is None or compressor_age_s >= params.min_on_s:
         return Decision(STOP, "cible atteinte, cycle minimal accompli")
@@ -144,11 +159,16 @@ def compute_inverter_setpoint(
     else:
         effective_max_bias = params.max_plausible_bias
 
+    high_power_surge = (
+        compressor_power_w is not None
+        and compressor_power_w >= params.high_power_limit_w
+    )
     high_power_approaching = (
         compressor_power_w is not None
         and compressor_power_w >= 1000.0
         and error <= 0.35
     )
+    power_braking = high_power_surge or high_power_approaching
 
     raw_clamped = min(
         room_temp + effective_max_bias,
@@ -160,8 +180,8 @@ def compute_inverter_setpoint(
             max(room_temp - 0.5, filtered_split_temp),
         )
         # Ignore les micro-baisses (pas de 1 °C) sans jamais garder une mémoire haute > +1.0 °C
-        # En freinage haute puissance à l'approche de la cible, aucun maintien haut n'est appliqué
-        max_filter_hold = 0.0 if high_power_approaching else 1.0
+        # En freinage haute puissance (approche cible ou pic >= 1500 W), aucun maintien haut n'est appliqué
+        max_filter_hold = 0.0 if power_braking else 1.0
         ref_split_temp = min(max(filt_clamped, raw_clamped), raw_clamped + max_filter_hold)
     else:
         ref_split_temp = raw_clamped
@@ -174,30 +194,48 @@ def compute_inverter_setpoint(
         elif outdoor_temp > 14.0:
             weather_offset = -0.2
 
+    step = params.step if params.step > 0 else 0.5
     p_band = max(0.1, params.p_band)
     low_power_sluggish = (
         not in_startup
         and compressor_power_w is not None
-        and 45.0 < compressor_power_w < 650.0
+        and params.power_threshold_w < compressor_power_w < 650.0
         and error >= 0.5
     )
     if low_power_sluggish:
         # Le compresseur tourne au ralenti (< 650 W) alors que la pièce est >= 0.5 °C sous la cible :
-        # on force un offset franc pour sortir l'inverter de son palier basse fréquence (~435 W).
-        if error >= 0.8:
-            boost = 1.0
-        elif error >= 0.6:
-            boost = 0.5
+        # on relance progressivement pour sortir du palier basse fréquence (~435 W) sans provoquer
+        # de pic haute pression > 2,5 kW (surtout sur split au pas 0,5 °C).
+        if step < 1.0:
+            if error >= 0.8:
+                boost = 0.5
+            elif error >= 0.6:
+                boost = 0.3
+            else:
+                boost = 0.2
+            base_max = max(params.max_offset, 2.0)
+            offset = min(base_max + boost, 2.5)
         else:
-            boost = 0.3
-        base_max = max(params.max_offset, 2.0)
-        offset = min(base_max + boost, max(4.0, params.max_offset + 1.0))
+            if error >= 0.8:
+                boost = 1.0
+            elif error >= 0.6:
+                boost = 0.5
+            else:
+                boost = 0.3
+            base_max = max(params.max_offset, 2.0)
+            offset = min(base_max + boost, max(4.0, params.max_offset + 1.0))
         mode = f"relance puissance ({compressor_power_w:.0f} W)"
     elif high_power_approaching:
         # La PAC pousse encore fort (>= 1000 W) alors qu'on approche de la cible (<= 0.35 °C) :
         # on réduit immédiatement l'offset au minimum pour freiner l'inertie et éviter tout yoyo.
         offset = max(0.2, params.min_offset + weather_offset)
         mode = f"freinage anti-dépassement ({compressor_power_w:.0f} W)"
+    elif high_power_surge:
+        # La PAC dépasse la limite haute puissance (>= 1500 W, ex. déverrouillage 5 min Panasonic) :
+        # on ramène l'offset au minimum sûr (+0.5 °C) pour éviter un pic > 2,5 kW et une coupure
+        # haute pression de 4 min sur un split unique.
+        offset = max(0.2, params.min_offset + min(0.2, max(0.0, weather_offset)))
+        mode = f"limitation anti-pic ({compressor_power_w:.0f} W)"
     elif effective_error >= p_band:
         offset = params.max_offset
         mode = "chauffe rapide"
@@ -219,12 +257,11 @@ def compute_inverter_setpoint(
     raw_setpoint = min(raw_setpoint, cap_steady)
 
     # 3. Démarrage doux progressif anti-pic (> 2 kW)
-    step = params.step if params.step > 0 else 0.5
-    if in_startup:
+    if in_startup and not power_braking:
         # En phase de démarrage, l'objectif est d'empêcher un saut thermique brutal
         # (ex: air chaud piégé sous le capot à 26 °C) tout en garantissant au moins
-        # +1.0 °C (phase 1) puis +1.5 °C (phase 2) au-dessus de la sonde stabilisée
-        # pour éviter qu'une sonde au pas entier (1 °C) ne coupe en thermo-off à 6 min.
+        # +1.0 °C (phase 1) puis +1.5 °C (phase 2, couvrant le déverrouillage 5 min Panasonic)
+        # au-dessus de la sonde stabilisée pour éviter un thermo-off prématuré.
         split_ref = ref_split_temp
         if cycle_elapsed_s < 180.0:
             soft_sp = round((split_ref + 1.0) / step) * step
@@ -238,6 +275,7 @@ def compute_inverter_setpoint(
     if (
         last_setpoint is not None
         and not in_startup
+        and not power_braking
         and abs(raw_setpoint - last_setpoint) < 0.65 * step
     ):
         rounded = round(last_setpoint / step) * step
@@ -245,7 +283,7 @@ def compute_inverter_setpoint(
     # Plancher anti-thermo-off strict : la consigne arrondie doit rester suffisamment
     # au-dessus de la sonde du split bornée (capteur souvent au pas entier de 1 °C)
     min_floor_offset = max(0.5, params.min_offset)
-    if not high_power_approaching:
+    if not power_braking:
         if in_startup:
             if error >= 0.4:
                 if cycle_elapsed_s is not None and cycle_elapsed_s < 180.0:
@@ -253,9 +291,9 @@ def compute_inverter_setpoint(
                 else:
                     min_floor_offset = max(min_floor_offset, 1.5 if error >= 0.5 else 1.0)
         elif low_power_sluggish:
-            min_floor_offset = max(min_floor_offset, 2.5 if step >= 1.0 else 2.0)
+            min_floor_offset = max(min_floor_offset, 2.5 if step >= 1.0 else 1.5)
             if error >= 0.8:
-                min_floor_offset = max(min_floor_offset, 3.2 if step >= 1.0 else 2.5)
+                min_floor_offset = max(min_floor_offset, 3.2 if step >= 1.0 else 2.0)
         elif error >= 0.7:
             min_floor_offset = max(min_floor_offset, 2.2 if step >= 1.0 else 1.5)
         elif error >= 0.4:
@@ -267,13 +305,25 @@ def compute_inverter_setpoint(
     # En demande de chauffe (error >= 0.4 °C), la consigne envoyée ne doit jamais être
     # bridée trop bas sous plafond, sinon la bouffée de chaleur à t=5 min coupe le compresseur
     # en thermo-off au bout de 6 minutes par temps doux (>= 10 °C ext).
-    if error >= 0.4 and not high_power_approaching:
+    if error >= 0.4 and not power_braking:
         if in_startup and cycle_elapsed_s is not None and cycle_elapsed_s < 180.0:
             min_target_margin = 1.5 if error >= 0.8 else (1.2 if step >= 1.0 else 1.0)
         else:
             min_target_margin = 1.8 if error >= 0.8 else 1.5
         target_floor = round((target_temp + min_target_margin) / step) * step
         floor_sp = max(floor_sp, target_floor)
+
+    # Rampe progressive en relance basse puissance : limiter la hausse à +1.0 °C par palier
+    # (au lieu d'un saut brutal +3.0 °C qui déclenche une coupure haute pression de 4 min).
+    if low_power_sluggish and last_setpoint is not None:
+        max_step_up = 1.0 if step <= 0.5 else max(1.0, step)
+        max_ramp_sp = round((last_setpoint + max_step_up) / step) * step
+        safe_min_sp = round((raw_clamped + max(0.5, params.min_offset)) / step) * step
+        if safe_min_sp < raw_clamped + 0.45:
+            safe_min_sp += step
+        ramp_cap = max(max_ramp_sp, safe_min_sp)
+        rounded = min(rounded, ramp_cap)
+        floor_sp = min(floor_sp, ramp_cap)
 
     rounded = max(rounded, floor_sp)
 

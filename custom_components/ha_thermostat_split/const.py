@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "ha_thermostat_split"
-VERSION = "0.5.11"
+VERSION = "0.5.12"
 
 CONF_NAME = "name"
 CONF_SPLIT = "split_entity"
@@ -32,7 +32,7 @@ CONF_INVERTER_P_BAND = "inverter_p_band"
 CONF_LEARNING_ENABLED = "learning_enabled"
 
 DEFAULTS: dict = {
-    CONF_POWER_THRESHOLD: 45.0,   # W : au-dessus, le compresseur est considéré en marche
+    CONF_POWER_THRESHOLD: 100.0,  # W : au-dessus, le compresseur est considéré en marche (ignore la résistance de carter ~60 W)
     CONF_MIN_ON: 30.0,            # min : cible de durée de marche minimale
     CONF_MIN_OFF: 5.0,            # min : cible de pause minimale
     CONF_COLD_TOL: 0.5,           # °C sous la cible pour démarrer

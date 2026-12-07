@@ -171,7 +171,7 @@ def _build_options_schema(cur: dict[str, Any], excluded_splits: list[str]) -> vo
 class HAThermostatSplitConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Ajout d'une pièce (ultra simple : 4 champs)."""
 
-    VERSION = 3
+    VERSION = 4
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None):
         errors: dict[str, str] = {}

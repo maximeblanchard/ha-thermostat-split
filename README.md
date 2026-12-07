@@ -17,7 +17,7 @@ Thermostat **virtuel par pièce** qui pilote un split réel (entité `climate`) 
 - **Apprentissage statistique anti-yoyo** : anticipe l'inertie thermique de la pièce en mesurant la vitesse de montée en température ($dT/dt$) et apprend le biais réel de la sonde du split en régime établi.
 - **Anti-spam double niveau** : 90 secondes pour les démarrages/arrêts et 5 minutes (zone morte de 1,0 °C) entre deux modulations de consigne pour préserver l'électronique et les API cloud/IR.
 - **Garantie d'appel unique** : mode et consigne envoyés en un seul appel de service pour ne jamais saturer ou bloquer le split.
-- **Suivi de la puissance électrique totale de la PAC** : compresseur considéré en marche si puissance > seuil (45 W par défaut).
+- **Suivi de la puissance électrique totale de la PAC** : compresseur considéré en marche si puissance > seuil (100 W par défaut, ignore la résistance de carter ~60 W par temps froid).
 - **Coordination multi-split intelligente** : partage le compresseur entre plusieurs pièces (démarrage libre si le compresseur tourne déjà, arrêt libre si une autre pièce chauffe).
 - **Planning hebdomadaire 7 jours & Carte Lovelace intégrée** : package complet clé-en-main inspiré de *Netatmo* et *Panasonic Comfort Cloud* (créneaux par jour `OFF` / `Confort` / `Éco` / `Boost` / `Absent` / température libre, copie rapide *Lun–Ven* / *Week-end*, dérogation manuelle temporaire jusqu'au prochain créneau, zéro installation séparée).
 

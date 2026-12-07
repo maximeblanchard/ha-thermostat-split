@@ -110,6 +110,43 @@ class Heating(unittest.TestCase):
         dec_cold = d(heating=True, compressor_on=False, compressor_age_s=10, temp=19.8, target=20.0)
         self.assertEqual(dec_cold.action, HOLD)
 
+    def test_no_false_abort_mid_cycle_or_during_defrost(self):
+        # Scénario réel 03/12 05h13 : après 14 min de chauffe (compressor_seen_on=True),
+        # une baisse transitoire de puissance alors que temp == target ne doit PAS déclencher
+        # "annulation démarrage" ni couper le split avant hot_tolerance.
+        dec = d(
+            heating=True,
+            compressor_on=False,
+            compressor_seen_on=True,
+            compressor_age_s=15,
+            temp=20.0,
+            target=20.0,
+        )
+        self.assertEqual(dec.action, HOLD)
+
+        # Micro-coupure (< 60 s, ex. inversion vanne 4 voies de dégivrage) même à target + hot_tol :
+        # attendre confirmation avant de couper le split.
+        dec_defrost = d(
+            heating=True,
+            compressor_on=False,
+            compressor_seen_on=True,
+            compressor_age_s=40,
+            temp=20.4,
+            target=20.0,
+        )
+        self.assertEqual(dec_defrost.action, HOLD)
+
+        # Après 60 s d'arrêt compresseur confirmé et cible + hot_tol atteinte : arrêt libre.
+        dec_confirmed = d(
+            heating=True,
+            compressor_on=False,
+            compressor_seen_on=True,
+            compressor_age_s=75,
+            temp=20.4,
+            target=20.0,
+        )
+        self.assertEqual(dec_confirmed.action, STOP)
+
     def test_unknown_age_is_old(self):
         self.assertEqual(
             d(heating=True, compressor_on=True, compressor_age_s=None, temp=20.4).action,
@@ -473,6 +510,83 @@ class InverterModulation(unittest.TestCase):
             last_setpoint=22.5,
         )
         self.assertEqual(sp_stay_22_5, 22.5)
+
+    def test_high_power_surge_braking_prevents_2500w_trip(self):
+        # Scénario réel 04/12 15h44 : à t=5m30s (déverrouillage Panasonic), la puissance passe 1674 W
+        # alors que error = 0.7 °C (> 0.35 °C) et last_setpoint = 22.5 °C.
+        # La limitation anti-pic doit ramener immédiatement la consigne à raw_clamped + 0.5 °C (21.5 °C)
+        # sans jamais tomber <= 21.0 °C (zéro thermo-off).
+        sp, offset, desc = compute_inverter_setpoint(
+            room_temp=18.8,
+            target_temp=19.5,
+            split_temp=21.0,
+            filtered_split_temp=21.8,
+            fallback_setpoint=24.0,
+            params=InverterParams(),
+            cycle_elapsed_s=330.0,
+            compressor_power_w=1674.0,
+            last_setpoint=22.5,
+        )
+        self.assertEqual(sp, 21.5)
+        self.assertIn("limitation anti-pic", desc)
+
+    def test_low_power_progressive_ramp_no_3c_slam(self):
+        # Scénario réel 01/12 07h45 : passage Eco 18.5 -> Confort 19.5 en croisière à 416 W
+        # (last_setpoint = 22.0 °C, split = 21.0 °C). Doit monter par palier de +1.0 °C (23.0 °C),
+        # jamais sauter brutalement à 25.0 °C (qui provoque une coupure haute pression de 4 min).
+        sp1, _, desc1 = compute_inverter_setpoint(
+            room_temp=18.3,
+            target_temp=19.5,
+            split_temp=21.0,
+            fallback_setpoint=24.0,
+            params=InverterParams(),
+            cycle_elapsed_s=3600.0,
+            compressor_power_w=416.0,
+            last_setpoint=22.0,
+        )
+        self.assertEqual(sp1, 23.0)
+        self.assertIn("relance puissance", desc1)
+
+        # Palier suivant si toujours < 650 W après 3-5 min : plafonné à 23.5 °C (offset max 2.5 °C au pas 0.5)
+        sp2, _, _ = compute_inverter_setpoint(
+            room_temp=18.3,
+            target_temp=19.5,
+            split_temp=21.0,
+            fallback_setpoint=24.0,
+            params=InverterParams(),
+            cycle_elapsed_s=3900.0,
+            compressor_power_w=430.0,
+            last_setpoint=23.0,
+        )
+        self.assertEqual(sp2, 23.5)
+
+    def test_crankcase_heater_power_does_not_trigger_sluggish_boost(self):
+        # Impulsion résistance de carter à 60 W (< power_threshold_w = 100 W) :
+        # ne doit pas déclencher de relance basse puissance.
+        _, _, desc = compute_inverter_setpoint(
+            room_temp=18.3,
+            target_temp=19.5,
+            split_temp=20.0,
+            fallback_setpoint=24.0,
+            params=InverterParams(),
+            cycle_elapsed_s=3600.0,
+            compressor_power_w=60.0,
+        )
+        self.assertNotIn("relance puissance", desc)
+
+    def test_default_startup_grace_covers_panasonic_5min_unlock(self):
+        # La fenêtre startup_grace_s par défaut (480 s) couvre le déverrouillage Panasonic à t=5 min (300 s).
+        sp, _, desc = compute_inverter_setpoint(
+            room_temp=18.3,
+            target_temp=19.5,
+            split_temp=19.0,
+            fallback_setpoint=24.0,
+            params=InverterParams(),
+            cycle_elapsed_s=380.0,
+            compressor_power_w=950.0,
+        )
+        self.assertIn("anti-pic phase 2", desc)
+        self.assertLessEqual(sp, 21.5)
 
 
 class AntiYoyoLearning(unittest.TestCase):

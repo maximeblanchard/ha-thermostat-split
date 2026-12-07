@@ -15,6 +15,7 @@ from .const import (
     CONF_INVERTER_MAX_OFFSET,
     CONF_INVERTER_MIN_OFFSET,
     CONF_MAX_OVERSHOOT,
+    CONF_POWER_THRESHOLD,
     DOMAIN,
     VERSION,
 )
@@ -155,6 +156,19 @@ async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry) ->
         )
         _LOGGER.info(
             "Migration de l'entrée %s vers v3 appliquée (offset_min=0.5 °C, offset_max=2.0 °C)",
+            config_entry.title,
+        )
+    if config_entry.version < 4:
+        new_data = {**config_entry.data}
+        new_options = {**config_entry.options}
+        for store in (new_data, new_options):
+            if CONF_POWER_THRESHOLD in store and float(store[CONF_POWER_THRESHOLD]) == 45.0:
+                store[CONF_POWER_THRESHOLD] = 100.0
+        hass.config_entries.async_update_entry(
+            config_entry, data=new_data, options=new_options, version=4
+        )
+        _LOGGER.info(
+            "Migration de l'entrée %s vers v4 appliquée (compressor_on_threshold=100 W anti-carter)",
             config_entry.title,
         )
     return True
