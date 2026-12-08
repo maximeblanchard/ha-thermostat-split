@@ -1229,8 +1229,9 @@ class HAThermostatSplit(ClimateEntity, RestoreEntity):
                 anti_idle_rescue = True
 
         # 3. Verrouillage anti-baisse uniquement en croisière basse puissance (< 650 W) hors démarrage :
-        # Empêche un micro-cran de -0.5 °C quand la pièce est encore froide et que la PAC stagne au ralenti,
-        # sans jamais bloquer la baisse rapide quand le capot ventilé refroidit (effective_current - wanted >= 1.0).
+        # Empêche de rabaisser la consigne (y compris une relance manuelle ou un palier d'escalade)
+        # tant que la pièce est encore froide et que la PAC stagne au ralenti (< 650 W),
+        # tout en gardant un garde-fou à +4.5 °C au-dessus de la sonde du split.
         if (
             cycle_elapsed_s is not None
             and cycle_elapsed_s >= self._inverter_params.startup_grace_s
@@ -1238,7 +1239,7 @@ class HAThermostatSplit(ClimateEntity, RestoreEntity):
             and (self._target - self._temp) >= 0.5
             and power_w is not None
             and self._threshold < power_w < 650.0
-            and (effective_current - wanted) <= 0.5
+            and (raw_split_temp is None or effective_current <= raw_split_temp + 4.5)
         ):
             wanted = max(wanted, effective_current)
 

@@ -560,6 +560,76 @@ class InverterModulation(unittest.TestCase):
         )
         self.assertEqual(sp2, 23.5)
 
+    def test_low_power_escalates_past_25c_offset_if_stagnant_and_keeps_startup_soft(self):
+        # Si la PAC stagne toujours < 650 W après avoir atteint +2.5 °C (23.5 °C sur sonde 21.0 °C),
+        # on escalade progressivement par crans de +0.5 °C jusqu'à +4.0 °C (25.0 °C), puis on freine
+        # immédiatement dès que la puissance décolle >= 1500 W.
+        sp3, _, desc3 = compute_inverter_setpoint(
+            room_temp=18.5,
+            target_temp=19.5,
+            split_temp=21.0,
+            fallback_setpoint=24.0,
+            params=InverterParams(),
+            cycle_elapsed_s=4200.0,
+            compressor_power_w=445.0,
+            last_setpoint=23.5,
+        )
+        self.assertEqual(sp3, 24.0)
+        self.assertIn("relance puissance", desc3)
+
+        sp4, _, _ = compute_inverter_setpoint(
+            room_temp=18.5,
+            target_temp=19.5,
+            split_temp=21.0,
+            fallback_setpoint=24.0,
+            params=InverterParams(),
+            cycle_elapsed_s=4500.0,
+            compressor_power_w=445.0,
+            last_setpoint=24.5,
+        )
+        self.assertEqual(sp4, 25.0)
+
+        # Plafonné à +4.0 °C au-dessus de la sonde split (25.0 °C)
+        sp_cap, _, _ = compute_inverter_setpoint(
+            room_temp=18.5,
+            target_temp=19.5,
+            split_temp=21.0,
+            fallback_setpoint=24.0,
+            params=InverterParams(),
+            cycle_elapsed_s=4800.0,
+            compressor_power_w=445.0,
+            last_setpoint=25.0,
+        )
+        self.assertEqual(sp_cap, 25.0)
+
+        # Dès que la puissance décolle >= 1500 W, le freinage anti-pic reprend la main
+        sp_brake, _, desc_brake = compute_inverter_setpoint(
+            room_temp=18.5,
+            target_temp=19.5,
+            split_temp=21.0,
+            fallback_setpoint=24.0,
+            params=InverterParams(),
+            cycle_elapsed_s=5000.0,
+            compressor_power_w=1650.0,
+            last_setpoint=24.5,
+        )
+        self.assertLess(sp_brake, 24.5)
+        self.assertIn("limitation anti-pic", desc_brake)
+
+        # Au démarrage (< startup_grace_s = 480 s), la montée douce anti-pic reste prioritaire
+        sp_start, _, desc_start = compute_inverter_setpoint(
+            room_temp=18.5,
+            target_temp=19.5,
+            split_temp=21.0,
+            fallback_setpoint=24.0,
+            params=InverterParams(),
+            cycle_elapsed_s=120.0,
+            compressor_power_w=445.0,
+            last_setpoint=22.0,
+        )
+        self.assertEqual(sp_start, 21.5)
+        self.assertIn("démarrage très doux", desc_start)
+
     def test_crankcase_heater_power_does_not_trigger_sluggish_boost(self):
         # Impulsion résistance de carter à 60 W (< power_threshold_w = 100 W) :
         # ne doit pas déclencher de relance basse puissance.

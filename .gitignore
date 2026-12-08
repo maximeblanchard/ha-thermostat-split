@@ -3,6 +3,7 @@ scratch/
 *.csv
 
 # Local Project Docs (ignored by Git)
+agent.md
 agents.md
 architecture.md
 status.md

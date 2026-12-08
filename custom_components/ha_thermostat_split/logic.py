@@ -215,6 +215,11 @@ def compute_inverter_setpoint(
                 boost = 0.2
             base_max = max(params.max_offset, 2.0)
             offset = min(base_max + boost, 2.5)
+            # Si le palier initial (+2.5 °C) est déjà appliqué et que la PAC stagne toujours < 650 W,
+            # escalader progressivement (+step) jusqu'à +4.0 °C pour sortir du palier minimal.
+            if last_setpoint is not None and last_setpoint >= ref_split_temp + offset - 0.1:
+                escalated = (last_setpoint - ref_split_temp) + step
+                offset = min(4.0, max(offset, escalated))
         else:
             if error >= 0.8:
                 boost = 1.0
@@ -224,6 +229,9 @@ def compute_inverter_setpoint(
                 boost = 0.3
             base_max = max(params.max_offset, 2.0)
             offset = min(base_max + boost, max(4.0, params.max_offset + 1.0))
+            if last_setpoint is not None and last_setpoint >= ref_split_temp + offset - 0.1:
+                escalated = (last_setpoint - ref_split_temp) + step
+                offset = min(max(4.5, params.max_offset + 1.5), max(offset, escalated))
         mode = f"relance puissance ({compressor_power_w:.0f} W)"
     elif high_power_approaching:
         # La PAC pousse encore fort (>= 1000 W) alors qu'on approche de la cible (<= 0.35 °C) :
